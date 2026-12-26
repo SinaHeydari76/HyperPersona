@@ -1,65 +1,38 @@
-# %% ==============================================================
-# === Imports and Setup ===
-# ==============================================================
 """
-Hyper Persona
-------------------------------------------------------------
-Components:
-    Part 1: NetworkX Graphs to PyTorch Geometric Data objects conversion
-    Part 2: Model Definition
-    Part 3: Utility Functions
-    Part 4: Training Loop
+HyperPersona: model and utilities.
+    Part 1: NetworkX graphs to PyTorch Geometric Data objects
+    Part 2: Model definition
+    Part 3: Utility functions
 """
 
-import dill
 import torch
 from torch_geometric.nn import TransformerConv, global_add_pool
-from torch_geometric.loader import DataLoader
 from torch_geometric.data import Data
-from sklearn.model_selection import StratifiedShuffleSplit 
 from sklearn.metrics import f1_score, accuracy_score, precision_score, recall_score
-import networkx as nx
-from tqdm import tqdm
-import torch.nn.functional as F
-import numpy as np
 
 
-# %% ============================================================================
-# === Part 1: NetworkX Graphs to PyTorch Geometric Data objects conversion ===
-# ==============================================================================
+# ==============================================================
+# Part 1: NetworkX graphs to PyTorch Geometric Data objects
+# ==============================================================
 def convert_nx_to_pyg(graphs, labels=None):
     """
-    Converts a list of NetworkX graphs (with node and edge features)
-    into PyTorch Geometric Data objects for model training.
+    Converts hierarchical NetworkX graphs (document, sentences, words)
+    into PyTorch Geometric Data objects.
 
-    Parameters
-    ----------
-    graphs : list of nx.Graph
-        List of hierarchical graphs (document → sentences → words).
-        Each node should contain a 'feature' tensor.
-        Each edge may contain a 'similarity' float.
-    labels : list or None
-        List of numerical labels corresponding to each graph.
+    Each node needs a 'feature' tensor. Each edge may have a 'similarity' float.
 
-    Returns
-    -------
-    pyg_data_list : list of torch_geometric.data.Data
-        Each Data object contains:
-            - x : Node feature matrix [num_nodes, feature_dim]
-            - edge_index : Tensor of edge pairs [2, num_edges]
-            - edge_attr : Tensor of edge weights [num_edges, 1]
-            - y : Target label tensor (if provided)
+    Returns a list of Data objects with:
+        x          : node features [num_nodes, feature_dim]
+        edge_index : edge pairs [2, num_edges]
+        edge_attr  : edge weights [num_edges, 1]
+        y          : label (if provided)
     """
     pyg_data_list = []
 
     for idx, G in enumerate(graphs):
-        # Map node IDs to contiguous indices
         node_map = {old: new for new, old in enumerate(G.nodes())}
-
-        # Stack node features into a single tensor
         x = torch.stack([G.nodes[n]['feature'].float() for n in G.nodes()])
 
-        # Convert edges and similarity attributes
         edge_index = torch.tensor(
             [[node_map[u], node_map[v]] for u, v in G.edges()],
             dtype=torch.long
@@ -70,7 +43,6 @@ def convert_nx_to_pyg(graphs, labels=None):
             dtype=torch.float
         )
 
-        # Create label tensor if available
         y = torch.tensor([labels[idx]], dtype=torch.float) if labels is not None else None
 
         pyg_data_list.append(Data(x=x, edge_index=edge_index, edge_attr=edge_attr, y=y))
@@ -78,45 +50,30 @@ def convert_nx_to_pyg(graphs, labels=None):
     return pyg_data_list
 
 
-# %% ==============================================================
-# === Part 2: Model Definition ===
+# ==============================================================
+# Part 2: Model definition
 # ==============================================================
 class TFConv(torch.nn.Module):
     """
-    Feature Selective Transformer-Based Graph Encoder
-
-    Architecture:
-        - Two TransformerConv layers with residual connections
-        - Layer normalization and sigmoid activations
-        - Feature selection via Gumbel-softmax
-        - Global additive pooling for graph embedding
-        - Feedforward classification head
+    Feature-selective Transformer-based graph encoder:
+    Gumbel feature mask, two TransformerConv layers with residual projections,
+    additive pooling and a feedforward classification head.
     """
-    def __init__(self, in_channels, num_labels=1, dropout=0.3, temperature=0.5, use_graph=True):
+    def __init__(self, in_channels, num_labels=1, dropout=0.3, temperature=0.5):
         super().__init__()
-        self.dropout = dropout
         self.temperature = temperature
-        self.use_graph = use_graph
 
         # Trainable feature selection logits
         self.feature_logits = torch.nn.Parameter(torch.zeros(in_channels))
-        if use_graph:
-            self.gnn1 = TransformerConv(in_channels, 128, heads=2, concat=False, edge_dim=1, dropout=dropout)
-            self.gnn2 = TransformerConv(128, 64, heads=1, concat=False, edge_dim=1, dropout=dropout)
-        else:
-            self.gnn1 = torch.nn.Linear(in_channels, 128)
-            self.gnn2 = torch.nn.Linear(128, 64)
-        # --- TransformerConv Block 1 ---
-        #self.gnn1 = TransformerConv(in_channels, 128, heads=2, concat=False, edge_dim=1, dropout=dropout)
+
+        self.gnn1 = TransformerConv(in_channels, 128, heads=2, concat=False, edge_dim=1, dropout=dropout)
+        self.gnn2 = TransformerConv(128, 64, heads=1, concat=False, edge_dim=1, dropout=dropout)
+
         self.proj1 = torch.nn.Linear(in_channels, 128)
         self.ln1 = torch.nn.LayerNorm(128)
-
-        # --- TransformerConv Block 2 ---
-        #self.gnn2 = TransformerConv(128, 64, heads=1, concat=False, edge_dim=1, dropout=dropout)
         self.proj2 = torch.nn.Linear(128, 64)
         self.ln2 = torch.nn.LayerNorm(64)
 
-        # --- Classification Head ---
         self.cls_head = torch.nn.Sequential(
             torch.nn.Linear(64, 16),
             torch.nn.LayerNorm(16),
@@ -128,88 +85,58 @@ class TFConv(torch.nn.Module):
         self.pool = global_add_pool
         self.activation_sigmoid = torch.nn.Sigmoid()
 
-    # ----------------------------------------------------------
     def sample_hard_mask(self, deterministic=False):
-        """Samples binary feature masks via Gumbel-softmax for feature selection."""
+        """Binary feature mask: Gumbel-sigmoid in training, threshold at inference."""
         if deterministic:
-            mask = (torch.sigmoid(self.feature_logits) > 0.5).float()
-        else:
-            gumbel = -torch.log(-torch.log(torch.rand_like(self.feature_logits) + 1e-9) + 1e-9)
-            y_soft = torch.sigmoid((self.feature_logits + gumbel) / self.temperature)
-            y_hard = (y_soft > 0.5).float()
-            mask = y_hard + (y_soft - y_soft.detach())
-        return mask
+            return (torch.sigmoid(self.feature_logits) > 0.5).float()
+        gumbel = -torch.log(-torch.log(torch.rand_like(self.feature_logits) + 1e-9) + 1e-9)
+        y_soft = torch.sigmoid((self.feature_logits + gumbel) / self.temperature)
+        y_hard = (y_soft > 0.5).float()
+        return y_hard + (y_soft - y_soft.detach())
 
-    # ----------------------------------------------------------
     def forward(self, batch, deterministic=False):
-        """Forward propagation for a mini-batch of graphs."""
         x, edge_index, edge_attr, batch_idx = batch.x, batch.edge_index, batch.edge_attr, batch.batch
 
-        # Apply feature mask
-        mask = self.sample_hard_mask(deterministic=deterministic)
-        x = x * mask
+        x = x * self.sample_hard_mask(deterministic=deterministic)
 
-        # --- GNN Block 1 ---
-        x1 = self.gnn1(x, edge_index, edge_attr) if self.use_graph else self.gnn1(x)
-        #x1 = self.gnn1(x, edge_index, edge_attr)
-        res1 = self.proj1(x)
-        x = self.ln1(x1 + res1)
-        x = self.activation_sigmoid(x)
+        x = self.activation_sigmoid(self.ln1(self.gnn1(x, edge_index, edge_attr) + self.proj1(x)))
+        x = self.activation_sigmoid(self.ln2(self.gnn2(x, edge_index, edge_attr) + self.proj2(x)))
 
-        # --- GNN Block 2 ---
-        x2 = self.gnn2(x, edge_index, edge_attr) if self.use_graph else self.gnn2(x)
-        #x2 = self.gnn2(x, edge_index, edge_attr)
-        res2 = self.proj2(x)
-        x = self.ln2(x2 + res2)
-        x = self.activation_sigmoid(x)
-
-        # --- Graph-level Representation ---
-        graph_emb = self.pool(x, batch_idx)
-        return self.cls_head(graph_emb)
+        return self.cls_head(self.pool(x, batch_idx))
 
 
-# %% ==============================================================
-# === Part 3: Utility Functions ===
+# ==============================================================
+# Part 3: Utility functions
 # ==============================================================
 def init_weights(m):
-    """Applies Xavier initialization to linear layers."""
+    """Xavier initialization for linear layers."""
     if isinstance(m, torch.nn.Linear):
         torch.nn.init.xavier_uniform_(m.weight)
         if m.bias is not None:
             torch.nn.init.zeros_(m.bias)
 
 
-def compute_accuracy(output, labels, threshold=0.5):
-    """Computes binary accuracy based on sigmoid thresholding."""
-    labels = labels.view(output.shape)
-    preds = (torch.sigmoid(output) > threshold).float()
-    return (preds == labels).sum().item() / labels.numel()
-
-
 @torch.no_grad()
 def evaluate(model, loader, criterion, deterministic=True):
-    """
-    Evaluates model on a given dataset (validation or test).
-    Computes mean loss, accuracy, precision, recall, and F1 score.
-    """
+    """Mean loss, accuracy, precision, recall and F1 on a validation or test loader."""
     model.eval()
-    val_loss, all_preds, all_labels = 0, [], []
+    device = next(model.parameters()).device
+    total_loss, all_preds, all_labels = 0, [], []
 
     for batch in loader:
         batch = batch.to(device)
         out = model(batch, deterministic=deterministic).view(-1)
         targets = batch.y.view(-1).float()
 
-        val_loss += criterion(out, targets).item()
-        preds = (torch.sigmoid(out) > 0.5).float()
-        all_preds.append(preds.cpu())
+        total_loss += criterion(out, targets).item()
+        all_preds.append((torch.sigmoid(out) > 0.5).float().cpu())
         all_labels.append(targets.cpu())
 
     all_preds = torch.cat(all_preds).numpy()
     all_labels = torch.cat(all_labels).numpy()
 
     return {
-        "loss": val_loss / len(loader),
+        "loss": total_loss / len(loader),
         "accuracy": accuracy_score(all_labels, all_preds),
         "precision": precision_score(all_labels, all_preds, zero_division=0),
         "recall": recall_score(all_labels, all_preds, zero_division=0),
