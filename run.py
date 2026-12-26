@@ -26,10 +26,8 @@ import networkx as nx
 from tqdm import tqdm
 from sklearn.model_selection import StratifiedShuffleSplit
 from torch_geometric.loader import DataLoader
-from torch_geometric.nn import TransformerConv, global_add_pool
 
-import Model
-from Model import init_weights, evaluate, convert_nx_to_pyg
+from Model import TFConv, init_weights, evaluate, convert_nx_to_pyg
 import Multilevelvectorization as MV
 from Multilevelsegmantation import segment
 
@@ -40,7 +38,6 @@ TRAITS = {"O": "Openness", "C": "Conscientiousness", "E": "Extrovertion",
 METRICS = ["accuracy", "f1", "precision", "recall"]
 
 device = MV.device
-Model.device = device   # Model.evaluate() expects a module-level `device`
 
 
 # ------------------------------------------------------------------ graphs
@@ -89,36 +86,6 @@ def get_graphs(texts):
     return data
 
 
-# ------------------------------------------------------------------ model
-class Net(nn.Module):
-    """Two TransformerConv layers with a learned Gumbel feature mask."""
-    def __init__(self, in_ch, dropout=DROPOUT, temperature=0.5):
-        super().__init__()
-        self.temperature = temperature
-        self.feature_logits = nn.Parameter(torch.zeros(in_ch))
-        self.gnn1 = TransformerConv(in_ch, 128, heads=2, concat=False, edge_dim=1, dropout=dropout)
-        self.proj1, self.ln1 = nn.Linear(in_ch, 128), nn.LayerNorm(128)
-        self.gnn2 = TransformerConv(128, 64, heads=1, concat=False, edge_dim=1, dropout=dropout)
-        self.proj2, self.ln2 = nn.Linear(128, 64), nn.LayerNorm(64)
-        self.cls_head = nn.Sequential(nn.Linear(64, 16), nn.LayerNorm(16), nn.Dropout(dropout),
-                                      nn.Sigmoid(), nn.Linear(16, 1))
-        self.act = nn.Sigmoid()
-
-    def sample_mask(self, deterministic):
-        if deterministic:
-            return (torch.sigmoid(self.feature_logits) > 0.5).float()
-        g = -torch.log(-torch.log(torch.rand_like(self.feature_logits) + 1e-9) + 1e-9)
-        soft = torch.sigmoid((self.feature_logits + g) / self.temperature)
-        hard = (soft > 0.5).float()
-        return hard + (soft - soft.detach())
-
-    def forward(self, b, deterministic=False):
-        x = b.x * self.sample_mask(deterministic)
-        x = self.act(self.ln1(self.gnn1(x, b.edge_index, b.edge_attr) + self.proj1(x)))
-        x = self.act(self.ln2(self.gnn2(x, b.edge_index, b.edge_attr) + self.proj2(x)))
-        return self.cls_head(global_add_pool(x, b.batch))
-
-
 # ------------------------------------------------------------------ protocol
 def split3(y, seed):
     """Stratified 70/10/20 train/val/test indices."""
@@ -146,7 +113,7 @@ def run_one(data, y, trait, seed):
 
     train_loader, val_loader, test_loader = loader(tr, True), loader(va, False), loader(te, False)
 
-    model = Net(data[0].x.shape[1]).to(device)
+    model = TFConv(data[0].x.shape[1], dropout=DROPOUT).to(device)
     model.apply(init_weights)
     opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WD)
     crit = nn.BCEWithLogitsLoss()
