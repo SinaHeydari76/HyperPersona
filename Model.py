@@ -92,21 +92,27 @@ class TFConv(torch.nn.Module):
         - Global additive pooling for graph embedding
         - Feedforward classification head
     """
-    def __init__(self, in_channels, num_labels=1, dropout=0.3, temperature=0.5):
+    def __init__(self, in_channels, num_labels=1, dropout=0.3, temperature=0.5, use_graph=True):
         super().__init__()
         self.dropout = dropout
         self.temperature = temperature
+        self.use_graph = use_graph
 
         # Trainable feature selection logits
         self.feature_logits = torch.nn.Parameter(torch.zeros(in_channels))
-
+        if use_graph:
+            self.gnn1 = TransformerConv(in_channels, 128, heads=2, concat=False, edge_dim=1, dropout=dropout)
+            self.gnn2 = TransformerConv(128, 64, heads=1, concat=False, edge_dim=1, dropout=dropout)
+        else:
+            self.gnn1 = torch.nn.Linear(in_channels, 128)
+            self.gnn2 = torch.nn.Linear(128, 64)
         # --- TransformerConv Block 1 ---
-        self.gnn1 = TransformerConv(in_channels, 128, heads=2, concat=False, edge_dim=1, dropout=dropout)
+        #self.gnn1 = TransformerConv(in_channels, 128, heads=2, concat=False, edge_dim=1, dropout=dropout)
         self.proj1 = torch.nn.Linear(in_channels, 128)
         self.ln1 = torch.nn.LayerNorm(128)
 
         # --- TransformerConv Block 2 ---
-        self.gnn2 = TransformerConv(128, 64, heads=1, concat=False, edge_dim=1, dropout=dropout)
+        #self.gnn2 = TransformerConv(128, 64, heads=1, concat=False, edge_dim=1, dropout=dropout)
         self.proj2 = torch.nn.Linear(128, 64)
         self.ln2 = torch.nn.LayerNorm(64)
 
@@ -144,13 +150,15 @@ class TFConv(torch.nn.Module):
         x = x * mask
 
         # --- GNN Block 1 ---
-        x1 = self.gnn1(x, edge_index, edge_attr)
+        x1 = self.gnn1(x, edge_index, edge_attr) if self.use_graph else self.gnn1(x)
+        #x1 = self.gnn1(x, edge_index, edge_attr)
         res1 = self.proj1(x)
         x = self.ln1(x1 + res1)
         x = self.activation_sigmoid(x)
 
         # --- GNN Block 2 ---
-        x2 = self.gnn2(x, edge_index, edge_attr)
+        x2 = self.gnn2(x, edge_index, edge_attr) if self.use_graph else self.gnn2(x)
+        #x2 = self.gnn2(x, edge_index, edge_attr)
         res2 = self.proj2(x)
         x = self.ln2(x2 + res2)
         x = self.activation_sigmoid(x)
