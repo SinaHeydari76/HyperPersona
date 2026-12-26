@@ -42,6 +42,8 @@ def convert_nx_to_pyg(graphs, labels=None):
             [[G[u][v].get('similarity', 0.0)] for u, v in G.edges()],
             dtype=torch.float
         )
+        edge_index = torch.cat([edge_index, edge_index.flip(0)], dim=1)
+        edge_attr = torch.cat([edge_attr, edge_attr], dim=0)
 
         y = torch.tensor([labels[idx]], dtype=torch.float) if labels is not None else None
 
