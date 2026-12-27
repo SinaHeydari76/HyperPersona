@@ -10,7 +10,7 @@ from typing import Dict, List, Tuple
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 # Path to the fine-tuned model directory
-model_path = "essays/bert-base-personality"
+model_path = "essays/bert-base-uncased"
 
 # Load pretrained tokenizer and model from the specified directory
 tokenizer = AutoTokenizer.from_pretrained(model_path)
